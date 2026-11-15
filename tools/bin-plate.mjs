@@ -22,7 +22,8 @@
 //   - U1 bed 270 x 270: the front 15 mm stays clear for the purge lines, and a 65 x 60 mm corner at
 //     the back right stays clear for the prime tower. Spare width on the right takes labels turned
 //     sideways.
-// Writes <name>_U1.3mf (one per plate), <name>.labels.json (open it in the app), and preview.svg/png.
+// Writes <name>_U1.3mf (one per plate, labels split evenly), <name>.labels.json (open it in the app),
+// and preview.svg/png of each plate (preview-N when there are several).
 
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -98,8 +99,10 @@ if (BED - MARGIN - sideX >= h) {
 if (!spots.length) throw new Error('label too big for the bed');
 
 const copies = spec.labels.flatMap((l, i) => Array.from({ length: l.qty || 1 }, () => i));
+// split evenly (20 labels at 19 per plate -> 10 + 10, not 19 + 1)
+const nPlates = Math.ceil(copies.length / spots.length), per = Math.ceil(copies.length / nPlates);
 const plates = [];
-for (let k = 0; k < copies.length; k += spots.length) plates.push(copies.slice(k, k + spots.length));
+for (let k = 0; k < copies.length; k += per) plates.push(copies.slice(k, k + per));
 console.log(copies.length, 'labels,', spots.length, 'per plate,', plates.length, plates.length === 1 ? 'plate' : 'plates');
 
 const partsOf = lays.map((lay) => buildParts(wasm, lay, print));
@@ -128,21 +131,25 @@ const project = {
 };
 writeFileSync(`${out}/${slug}.labels.json`, JSON.stringify({ app: '3d-labels', version: 1, project, assets: [] }, null, 1));
 
-// preview of the first plate, looking down with the back of the bed at the top
-let body = `<rect width="${BED}" height="${BED}" fill="#d8d8d8"/><rect x="${BED - TOWER.w}" y="${BED - TOWER.h}" width="${TOWER.w - 4}" height="${TOWER.h - 4}" fill="none" stroke="#888" stroke-dasharray="3 3"/>`;
-plates[0].forEach((i, n) => {
-  const s = spots[n], lay = lays[i];
-  const tf = s.rot ? `translate(${s.x + h} ${s.y}) rotate(90)` : `translate(${s.x} ${s.y})`;
-  body += `<g transform="${tf}"><path d="${polysToPath(lay.outline)}" fill="${print.baseColor}" transform="scale(1,-1)"/><path d="${polysToPath(lay.ink)}" fill="${print.inkColor}" transform="scale(1,-1)"/></g>`;
-});
-const svg = `${out}/preview.svg`;
-writeFileSync(svg, `<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="1100" viewBox="-2 -272 274 274"><g transform="scale(1,-1)">${body}</g></svg>`);
-try {
-  const { chromium } = createRequire(import.meta.url)('/var/www/html/claude-browser/node_modules/playwright');
-  const b = await chromium.launch();
-  const pg = await b.newPage();
-  await pg.goto('file://' + svg);
-  await (await pg.$('svg')).screenshot({ path: `${out}/preview.png` });
-  await b.close();
-  console.log('-> preview.png');
-} catch (e) { console.log('(no preview.png: Playwright not available)'); }
+// a preview of each plate, looking down with the back of the bed at the top
+let browser = null;
+try { browser = await createRequire(import.meta.url)('/var/www/html/claude-browser/node_modules/playwright').chromium.launch(); }
+catch (e) { console.log('(no preview.png: Playwright not available)'); }
+for (const [p, plate] of plates.entries()) {
+  let body = `<rect width="${BED}" height="${BED}" fill="#d8d8d8"/><rect x="${BED - TOWER.w}" y="${BED - TOWER.h}" width="${TOWER.w - 4}" height="${TOWER.h - 4}" fill="none" stroke="#888" stroke-dasharray="3 3"/>`;
+  plate.forEach((i, n) => {
+    const s = spots[n], lay = lays[i];
+    const tf = s.rot ? `translate(${s.x + h} ${s.y}) rotate(90)` : `translate(${s.x} ${s.y})`;
+    body += `<g transform="${tf}"><path d="${polysToPath(lay.outline)}" fill="${print.baseColor}" transform="scale(1,-1)"/><path d="${polysToPath(lay.ink)}" fill="${print.inkColor}" transform="scale(1,-1)"/></g>`;
+  });
+  const base = `${out}/preview${plates.length > 1 ? '-' + (p + 1) : ''}`;
+  writeFileSync(base + '.svg', `<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="1100" viewBox="-2 -272 274 274"><g transform="scale(1,-1)">${body}</g></svg>`);
+  if (browser) {
+    const pg = await browser.newPage();
+    await pg.goto('file://' + base + '.svg');
+    await (await pg.$('svg')).screenshot({ path: base + '.png' });
+    await pg.close();
+    console.log('->', base.split('/').pop() + '.png');
+  }
+}
+if (browser) await browser.close();
