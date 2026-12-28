@@ -18,7 +18,7 @@
 //   - raised text: 1.6 mm black plate, letters 0.6 mm (3 layers) on top, one tool change, printed face up.
 //     2 layers of letters looked thin. Slice with Top shell layers 3, Bottom 2, both shell thicknesses 0.
 //   - Atkinson Hyperlegible Bold, main line 7.75 mm, second line 4.75 mm, icon on top, centered.
-//     If a title doesn't fit, the text shrinks for the whole plate, so put words like "Coarse"
+//     If a title doesn't fit, the text shrinks on every label of that size, so put words like "Coarse"
 //     on the second line instead ("2 1/2\" Drywall" / "Coarse, Phillips").
 //   - The icon is 70% on the 6-bin size, 100% on the others. (The app has one icon size per project, so
 //     a mixed .labels.json opened there shows the main preset's icon size on every label.)
@@ -77,20 +77,31 @@ const ctx = { wasm, font, icon: (id) => {
   return iconCache.get(id);
 } };
 
-// the house size, or the largest size (0.25 mm steps) where every label fits, second line at 60%
-let style = null;
+// per label size: the house text size, or the largest (0.25 mm steps) where every label of that size
+// fits, second line at 60%
 const iconPctOf = (preset) => spec.style?.iconPct ?? (preset === 'tipout-6' ? 70 : HOUSE_STYLE.iconPct);
 const want = { ...DEFAULT_STYLE, ...HOUSE_STYLE, ...spec.style, iconPct: iconPctOf(spec.preset) };
-const layOne = (l, i, st) => layoutLabel(ctx, l, sizes[i], { ...st, iconPct: iconPctOf(presetOf(l)) });
-for (let t = want.titleH; t >= 3 && !style; t -= 0.25) {
-  const st = t === want.titleH ? want : { ...want, titleH: t, subH: Math.round(t * 0.6 * 4) / 4 };
-  const bad = spec.labels.filter((l, i) => layOne(l, i, st).overflow);
-  if (!bad.length) style = st;
-  else if (t === want.titleH) console.log('Too long at', t, 'mm:', bad.map((l) => l.title).join(' | '), '-> shrinking the whole plate');
+const layOne = (i, st) => layoutLabel(ctx, spec.labels[i], sizes[i], { ...st, iconPct: iconPctOf(presetOf(spec.labels[i])) });
+const groups = new Map(); // "w x h" -> label indexes
+sizes.forEach((s, i) => { const k = `${s.w} x ${s.h}`; groups.set(k, [...(groups.get(k) || []), i]); });
+const styles = [];
+for (const [key, idx] of groups) {
+  let st = null;
+  for (let t = want.titleH; t >= 3 && !st; t -= 0.25) {
+    const cand = t === want.titleH ? want : { ...want, titleH: t, subH: Math.round(t * 0.6 * 4) / 4 };
+    const bad = idx.filter((i) => layOne(i, cand).overflow);
+    if (!bad.length) st = cand;
+    else if (t === want.titleH) console.log('Too long at', t, 'mm:', bad.map((i) => spec.labels[i].title).join(' | '), `-> shrinking every ${key} mm label`);
+  }
+  if (!st) throw new Error('too long even at 3 mm: ' + idx.map((i) => spec.labels[i].title).join(' | '));
+  console.log(`text on ${key} mm: main`, st.titleH, 'mm, second', st.subH, 'mm');
+  for (const i of idx) styles[i] = st;
 }
-console.log('text: main', style.titleH, 'mm, second', style.subH, 'mm');
-const lays = spec.labels.map((l, i) => layOne(l, i, style));
+const lays = spec.labels.map((l, i) => layOne(i, styles[i]));
 lays.forEach((lay, i) => { if (lay.warnings.length) console.log('  ', spec.labels[i].title, lay.warnings.join('; ')); });
+// the app has one text size per project: use the biggest, and let it shrink the labels that need less
+let style = styles.reduce((a, b) => (b.titleH > a.titleH ? b : a));
+if (styles.some((st) => st.titleH !== style.titleH)) style = { ...style, sizeMode: 'shrink' };
 
 // spots on one plate: a grid from the front, then a sideways column in the spare width on the right
 const clearOfTower = (x, y, w, h) => x + w <= BED - TOWER.w || y + h <= BED - TOWER.h;
