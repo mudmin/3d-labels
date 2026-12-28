@@ -7,7 +7,8 @@
 //   "preset": "tipout-5",               // a size preset id from js/presets.js (or "size": { "w": mm, "h": mm })
 //   "labels": [
 //     { "title": "3\" Deck Screws", "sub": "Torx T25", "icon": "torx" },
-//     { "title": "2\" Drywall", "sub": "Phillips", "icon": "phillips", "qty": 2 }
+//     { "title": "2\" Drywall", "sub": "Phillips", "icon": "phillips", "qty": 2 },
+//     { "title": "1\" Wood", "sub": "Phillips", "icon": "phillips", "preset": "tipout-6" }   // a different size on the same plate
 //   ],
 //   "style": { ... },                   // optional overrides of the house style below
 //   "print": { ... }                    // optional overrides of the house print settings below
@@ -19,9 +20,11 @@
 //   - Atkinson Hyperlegible Bold, main line 7.75 mm, second line 4.75 mm, icon on top, centered.
 //     If a title doesn't fit, the text shrinks for the whole plate, so put words like "Coarse"
 //     on the second line instead ("2 1/2\" Drywall" / "Coarse, Phillips").
+//   - The icon is 70% on the 6-bin size, 100% on the others. (The app has one icon size per project, so
+//     a mixed .labels.json opened there shows the main preset's icon size on every label.)
 //   - U1 bed 270 x 270: the front 15 mm stays clear for the purge lines, and a 65 x 60 mm corner at
 //     the back right stays clear for the prime tower. Spare width on the right takes labels turned
-//     sideways.
+//     sideways. Mixed sizes go in rows instead, tallest labels at the front.
 // Writes <name>_U1.3mf (one per plate, labels split evenly), <name>.labels.json (open it in the app),
 // and preview.svg/png of each plate (preview-N when there are several).
 
@@ -49,6 +52,15 @@ const slug = (spec.name || 'labels').replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$
 const pre = spec.preset ? findPreset(spec.preset) : null;
 if (spec.preset && !pre) throw new Error('unknown preset ' + spec.preset);
 const size = { w: spec.size?.w ?? pre.w, h: spec.size?.h ?? pre.h, r: spec.size?.r ?? 1.5 };
+const presetOf = (l) => l.preset || (l.size ? null : spec.preset);
+const sizes = spec.labels.map((l) => {
+  if (l.size) return { w: l.size.w, h: l.size.h, r: size.r };
+  if (!l.preset) return size;
+  const p = findPreset(l.preset);
+  if (!p) throw new Error('unknown preset ' + l.preset);
+  return { w: p.w, h: p.h, r: size.r };
+});
+const mixed = sizes.some((s) => s.w !== size.w || s.h !== size.h);
 const print = { ...DEFAULT_PRINT, ...HOUSE_PRINT, ...spec.print };
 
 const wasm = await ManifoldModule();
@@ -67,15 +79,17 @@ const ctx = { wasm, font, icon: (id) => {
 
 // the house size, or the largest size (0.25 mm steps) where every label fits, second line at 60%
 let style = null;
-const want = { ...DEFAULT_STYLE, ...HOUSE_STYLE, ...spec.style };
+const iconPctOf = (preset) => spec.style?.iconPct ?? (preset === 'tipout-6' ? 70 : HOUSE_STYLE.iconPct);
+const want = { ...DEFAULT_STYLE, ...HOUSE_STYLE, ...spec.style, iconPct: iconPctOf(spec.preset) };
+const layOne = (l, i, st) => layoutLabel(ctx, l, sizes[i], { ...st, iconPct: iconPctOf(presetOf(l)) });
 for (let t = want.titleH; t >= 3 && !style; t -= 0.25) {
   const st = t === want.titleH ? want : { ...want, titleH: t, subH: Math.round(t * 0.6 * 4) / 4 };
-  const bad = spec.labels.filter((l) => layoutLabel(ctx, l, size, st).overflow);
+  const bad = spec.labels.filter((l, i) => layOne(l, i, st).overflow);
   if (!bad.length) style = st;
   else if (t === want.titleH) console.log('Too long at', t, 'mm:', bad.map((l) => l.title).join(' | '), '-> shrinking the whole plate');
 }
 console.log('text: main', style.titleH, 'mm, second', style.subH, 'mm');
-const lays = spec.labels.map((l) => layoutLabel(ctx, l, size, style));
+const lays = spec.labels.map((l, i) => layOne(l, i, style));
 lays.forEach((lay, i) => { if (lay.warnings.length) console.log('  ', spec.labels[i].title, lay.warnings.join('; ')); });
 
 // spots on one plate: a grid from the front, then a sideways column in the spare width on the right
@@ -96,19 +110,40 @@ if (BED - MARGIN - sideX >= h) {
     if (clearOfTower(sideX, y, h, w)) spots.push({ x: sideX, y, rot: true });
   }
 }
-if (!spots.length) throw new Error('label too big for the bed');
+if (!mixed && !spots.length) throw new Error('label too big for the bed');
 
 const copies = spec.labels.flatMap((l, i) => Array.from({ length: l.qty || 1 }, () => i));
-// split evenly (20 labels at 19 per plate -> 10 + 10, not 19 + 1)
-const nPlates = Math.ceil(copies.length / spots.length), per = Math.ceil(copies.length / nPlates);
-const plates = [];
-for (let k = 0; k < copies.length; k += per) plates.push(copies.slice(k, k + per));
-console.log(copies.length, 'labels,', spots.length, 'per plate,', plates.length, plates.length === 1 ? 'plate' : 'plates');
+const plates = []; // each a list of { i: label index, x, y, rot }
+if (!mixed) {
+  // split evenly (20 labels at 19 per plate -> 10 + 10, not 19 + 1)
+  const nPlates = Math.ceil(copies.length / spots.length), per = Math.ceil(copies.length / nPlates);
+  for (let k = 0; k < copies.length; k += per) plates.push(copies.slice(k, k + per).map((i, n) => ({ i, ...spots[n] })));
+  console.log(copies.length, 'labels,', spots.length, 'per plate,', plates.length, plates.length === 1 ? 'plate' : 'plates');
+} else {
+  // rows from the front, one size per row, tallest first, in list order within a size
+  const order = [...copies].sort((a, b) => sizes[b].h - sizes[a].h || sizes[b].w - sizes[a].w);
+  let plate = null, x = 0, y = 0, row = null;
+  for (const i of order) {
+    const s = sizes[i];
+    if (s.w > BED - 2 * MARGIN || s.h > BED - FRONT - MARGIN) throw new Error('label too big for the bed: ' + spec.labels[i].title);
+    const fits = () => x + s.w <= BED - MARGIN && y + s.h <= BED - MARGIN && clearOfTower(x, y, s.w, s.h);
+    const sameRow = plate && row.w === s.w && row.h === s.h;
+    if (!sameRow || !fits()) {
+      if (plate) { x = MARGIN; y += row.h + GAP; }
+      if (!plate || !fits()) { plate = []; plates.push(plate); x = MARGIN; y = FRONT; }
+      row = s;
+    }
+    if (!fits()) throw new Error('no room beside the prime tower for: ' + spec.labels[i].title);
+    plate.push({ i, x, y });
+    x += s.w + GAP;
+  }
+  console.log(copies.length, 'labels, mixed sizes,', plates.length, plates.length === 1 ? 'plate' : 'plates');
+}
 
 const partsOf = lays.map((lay) => buildParts(wasm, lay, print));
 plates.forEach((plate, p) => {
-  const objs = plate.map((i, n) => {
-    const s = spots[n], l = spec.labels[i];
+  const objs = plate.map((s) => {
+    const i = s.i, l = spec.labels[i], h = sizes[i].h;
     return { name: l.title + (l.sub ? ' ' + l.sub : ''), parts: partsOf[i].map((part) => ({
       name: part.role === 'ink' ? 'text' : 'plate',
       extruder: part.role === 'ink' ? print.inkSlot : print.baseSlot,
@@ -127,7 +162,7 @@ const project = {
   id: uid(), name: spec.name || 'labels', created: Date.now(), updated: Date.now(), version: 1, units: 'in', exportFormat: '3mf',
   size: { ...size, preset: spec.preset || null }, style, print,
   plate: { printer: 'Snapmaker / U1 (toolchanger)', w: BED, h: BED, margin: MARGIN, gap: GAP },
-  labels: spec.labels.map(({ qty, ...l }) => ({ id: uid(), qty: qty || 1, size: null, sub: '', ...l })),
+  labels: spec.labels.map(({ qty, preset, size: own, ...l }, i) => ({ id: uid(), qty: qty || 1, size: sizes[i] === size ? null : { w: sizes[i].w, h: sizes[i].h }, sub: '', ...l })),
 };
 writeFileSync(`${out}/${slug}.labels.json`, JSON.stringify({ app: '3d-labels', version: 1, project, assets: [] }, null, 1));
 
@@ -137,8 +172,8 @@ try { browser = await createRequire(import.meta.url)('/var/www/html/claude-brows
 catch (e) { console.log('(no preview.png: Playwright not available)'); }
 for (const [p, plate] of plates.entries()) {
   let body = `<rect width="${BED}" height="${BED}" fill="#d8d8d8"/><rect x="${BED - TOWER.w}" y="${BED - TOWER.h}" width="${TOWER.w - 4}" height="${TOWER.h - 4}" fill="none" stroke="#888" stroke-dasharray="3 3"/>`;
-  plate.forEach((i, n) => {
-    const s = spots[n], lay = lays[i];
+  plate.forEach((s) => {
+    const lay = lays[s.i], h = sizes[s.i].h;
     const tf = s.rot ? `translate(${s.x + h} ${s.y}) rotate(90)` : `translate(${s.x} ${s.y})`;
     body += `<g transform="${tf}"><path d="${polysToPath(lay.outline)}" fill="${print.baseColor}" transform="scale(1,-1)"/><path d="${polysToPath(lay.ink)}" fill="${print.inkColor}" transform="scale(1,-1)"/></g>`;
   });
